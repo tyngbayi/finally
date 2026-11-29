@@ -101,3 +101,54 @@ class TestPriceCache:
         cache = PriceCache()
         update = cache.update("AAPL", 190.12345)
         assert update.price == 190.12
+
+
+class TestSessionBaseline:
+    """The cache records each ticker's first price as its session baseline."""
+
+    def test_first_update_sets_baseline_to_first_price(self):
+        """The first price seen becomes the baseline, so session change is zero."""
+        cache = PriceCache()
+        update = cache.update("AAPL", 190.00)
+        assert update.session_baseline == 190.00
+        assert update.session_change_percent == 0.0
+
+    def test_baseline_persists_across_updates(self):
+        """Later updates keep the original baseline rather than tracking the last tick."""
+        cache = PriceCache()
+        cache.update("AAPL", 100.00)
+        cache.update("AAPL", 150.00)
+        update = cache.update("AAPL", 200.00)
+
+        assert update.session_baseline == 100.00
+        assert update.session_change_percent == 100.0
+        # The tick-over-tick figure is a different, much smaller number
+        assert update.change_percent == 33.3333
+
+    def test_baseline_is_per_ticker(self):
+        """Each ticker gets its own independent baseline."""
+        cache = PriceCache()
+        cache.update("AAPL", 100.00)
+        cache.update("GOOGL", 500.00)
+        cache.update("AAPL", 110.00)
+        cache.update("GOOGL", 400.00)
+
+        assert cache.get("AAPL").session_change_percent == 10.0
+        assert cache.get("GOOGL").session_change_percent == -20.0
+
+    def test_remove_clears_baseline(self):
+        """Re-adding a removed ticker starts a fresh baseline, not the old one."""
+        cache = PriceCache()
+        cache.update("AAPL", 100.00)
+        cache.update("AAPL", 150.00)
+        cache.remove("AAPL")
+
+        update = cache.update("AAPL", 250.00)
+        assert update.session_baseline == 250.00
+        assert update.session_change_percent == 0.0
+
+    def test_baseline_is_rounded(self):
+        """The baseline is rounded like the price, so session % is not skewed."""
+        cache = PriceCache()
+        update = cache.update("AAPL", 190.12345)
+        assert update.session_baseline == 190.12

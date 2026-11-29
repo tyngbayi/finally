@@ -14,6 +14,7 @@ class PriceUpdate:
     price: float
     previous_price: float
     timestamp: float = field(default_factory=time.time)  # Unix seconds
+    session_baseline: float | None = None  # First price seen this session
 
     @property
     def change(self) -> float:
@@ -22,10 +23,28 @@ class PriceUpdate:
 
     @property
     def change_percent(self) -> float:
-        """Percentage change from previous update."""
+        """Percentage change from previous update.
+
+        This is tick-over-tick (~500ms apart), so it is small by nature. Use
+        session_change_percent for anything presented as a ticker's movement.
+        """
         if self.previous_price == 0:
             return 0.0
         return round((self.price - self.previous_price) / self.previous_price * 100, 4)
+
+    @property
+    def session_change(self) -> float:
+        """Absolute price change since the first price seen this session."""
+        if not self.session_baseline:
+            return 0.0
+        return round(self.price - self.session_baseline, 4)
+
+    @property
+    def session_change_percent(self) -> float:
+        """Percentage change since the first price seen this session."""
+        if not self.session_baseline:
+            return 0.0
+        return round((self.price - self.session_baseline) / self.session_baseline * 100, 4)
 
     @property
     def direction(self) -> str:
@@ -46,4 +65,7 @@ class PriceUpdate:
             "change": self.change,
             "change_percent": self.change_percent,
             "direction": self.direction,
+            "session_baseline": self.session_baseline,
+            "session_change": self.session_change,
+            "session_change_percent": self.session_change_percent,
         }
