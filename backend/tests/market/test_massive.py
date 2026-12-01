@@ -3,19 +3,44 @@
 from unittest.mock import MagicMock, patch
 
 import pytest
+from massive.rest.models import LastTrade, TickerSnapshot
 
 from app.market.cache import PriceCache
-from app.market.massive_client import MassiveDataSource
+from app.market.massive_client import (
+    STOCKS_MARKET_TYPE,
+    MassiveDataSource,
+    trade_timestamp_to_seconds,
+)
+
+# Nanoseconds, the unit sip_timestamp actually arrives in.
+TS_NS = 1707580800_000_000_000
 
 
-def _make_snapshot(ticker: str, price: float, timestamp_ms: int) -> MagicMock:
-    """Create a mock Massive snapshot object."""
-    snap = MagicMock()
-    snap.ticker = ticker
-    snap.last_trade = MagicMock()
-    snap.last_trade.price = price
-    snap.last_trade.timestamp = timestamp_ms
-    return snap
+def _make_snapshot(ticker: str, price: float, sip_timestamp: int) -> TickerSnapshot:
+    """Build a snapshot using the real vendor dataclasses.
+
+    Deliberately not a MagicMock: a mock accepts any attribute name, which is
+    how the client came to read a `last_trade.timestamp` field that has never
+    existed on LastTrade.
+    """
+    return TickerSnapshot(
+        ticker=ticker,
+        last_trade=LastTrade(ticker=ticker, price=price, sip_timestamp=sip_timestamp),
+    )
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (None, None),
+        (1707580800_000_000_000, 1707580800.0),  # nanoseconds
+        (1707580800_000_000, 1707580800.0),  # microseconds
+        (1707580800_000, 1707580800.0),  # milliseconds
+        (1707580800, 1707580800.0),  # seconds
+    ],
+)
+def test_trade_timestamp_to_seconds(raw, expected):
+    assert trade_timestamp_to_seconds(raw) == expected
 
 
 @pytest.mark.asyncio
@@ -34,8 +59,8 @@ class TestMassiveDataSource:
         source._client = MagicMock()  # Satisfy the _poll_once guard
 
         mock_snapshots = [
-            _make_snapshot("AAPL", 190.50, 1707580800000),
-            _make_snapshot("GOOGL", 175.25, 1707580800000),
+            _make_snapshot("AAPL", 190.50, TS_NS),
+            _make_snapshot("GOOGL", 175.25, TS_NS),
         ]
 
         with patch.object(source, "_fetch_snapshots", return_value=mock_snapshots):
@@ -55,10 +80,10 @@ class TestMassiveDataSource:
         source._tickers = ["AAPL", "BAD"]
         source._client = MagicMock()  # Satisfy the _poll_once guard
 
-        good_snap = _make_snapshot("AAPL", 190.50, 1707580800000)
-        bad_snap = MagicMock()
-        bad_snap.ticker = "BAD"
-        bad_snap.last_trade = None  # Will cause AttributeError
+        good_snap = _make_snapshot("AAPL", 190.50, TS_NS)
+        # Massive returns a snapshot with no lastTrade for a ticker that has
+        # not traded (halted, delisted, or pre-market).
+        bad_snap = TickerSnapshot(ticker="BAD", last_trade=None)
 
         with patch.object(source, "_fetch_snapshots", return_value=[good_snap, bad_snap]):
             await source._poll_once()
@@ -84,7 +109,7 @@ class TestMassiveDataSource:
         assert cache.get_price("AAPL") is None  # No update happened
 
     async def test_timestamp_conversion(self):
-        """Test that timestamps are converted from milliseconds to seconds."""
+        """Test that sip_timestamp nanoseconds are converted to Unix seconds."""
         cache = PriceCache()
         source = MassiveDataSource(
             api_key="test-key",
@@ -94,7 +119,7 @@ class TestMassiveDataSource:
         source._tickers = ["AAPL"]
         source._client = MagicMock()  # Satisfy the _poll_once guard
 
-        mock_snapshots = [_make_snapshot("AAPL", 190.50, 1707580800000)]
+        mock_snapshots = [_make_snapshot("AAPL", 190.50, TS_NS)]
 
         with patch.object(source, "_fetch_snapshots", return_value=mock_snapshots):
             await source._poll_once()
@@ -189,7 +214,7 @@ class TestMassiveDataSource:
         cache = PriceCache()
         source = MassiveDataSource(api_key="test-key", price_cache=cache, poll_interval=60.0)
 
-        mock_snapshots = [_make_snapshot("AAPL", 190.50, 1707580800000)]
+        mock_snapshots = [_make_snapshot("AAPL", 190.50, TS_NS)]
 
         with patch("app.market.massive_client.RESTClient"):
             with patch.object(source, "_fetch_snapshots", return_value=mock_snapshots):
@@ -199,3 +224,22 @@ class TestMassiveDataSource:
         assert cache.get_price("AAPL") == 190.50
 
         await source.stop()
+
+    async def test_fetch_passes_literal_stocks_market_type(self):
+        """market_type must be the literal "stocks", not SnapshotMarketType.STOCKS.
+
+        The library compares `market_type == SnapshotMarketType.STOCKS.value`, so
+        passing the enum member itself fails the check, the locale falls through
+        to "global", and the enum stringifies into the request path.
+        """
+        cache = PriceCache()
+        source = MassiveDataSource(api_key="test-key", price_cache=cache)
+        source._tickers = ["AAPL"]
+        source._client = MagicMock()
+
+        source._fetch_snapshots()
+
+        kwargs = source._client.get_snapshot_all.call_args.kwargs
+        assert kwargs["market_type"] == "stocks"
+        assert isinstance(kwargs["market_type"], str)
+        assert STOCKS_MARKET_TYPE == "stocks"

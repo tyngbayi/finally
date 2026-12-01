@@ -6,12 +6,35 @@ import asyncio
 import logging
 
 from massive import RESTClient
-from massive.rest.models import SnapshotMarketType
 
 from .cache import PriceCache
 from .interface import MarketDataSource
 
 logger = logging.getLogger(__name__)
+
+# get_snapshot_all requires the literal string "stocks". The SnapshotMarketType
+# enum does not work: it is a plain Enum, so the library's `market_type ==
+# SnapshotMarketType.STOCKS.value` check is False for the member itself, the
+# locale falls through to "global", and the enum stringifies into the URL path.
+STOCKS_MARKET_TYPE = "stocks"
+
+
+def trade_timestamp_to_seconds(raw: float | None) -> float | None:
+    """Normalize a Massive trade timestamp to Unix seconds.
+
+    The client does no unit conversion and the units are not documented, so
+    branch on magnitude rather than assuming: lastTrade timestamps appear to be
+    nanoseconds while bar timestamps are milliseconds.
+    """
+    if raw is None:
+        return None
+    if raw > 1e17:
+        return raw / 1e9
+    if raw > 1e14:
+        return raw / 1e6
+    if raw > 1e11:
+        return raw / 1e3
+    return float(raw)
 
 
 class MassiveDataSource(MarketDataSource):
@@ -22,7 +45,7 @@ class MassiveDataSource(MarketDataSource):
 
     Rate limits:
       - Free tier: 5 req/min → poll every 15s (default)
-      - Paid tiers: higher limits → poll every 2-5s
+      - Paid tiers: higher limits → poll every 2-15s
     """
 
     def __init__(
@@ -97,22 +120,20 @@ class MassiveDataSource(MarketDataSource):
             snapshots = await asyncio.to_thread(self._fetch_snapshots)
             processed = 0
             for snap in snapshots:
-                try:
-                    price = snap.last_trade.price
-                    # Massive timestamps are Unix milliseconds → convert to seconds
-                    timestamp = snap.last_trade.timestamp / 1000.0
-                    self._cache.update(
-                        ticker=snap.ticker,
-                        price=price,
-                        timestamp=timestamp,
-                    )
-                    processed += 1
-                except (AttributeError, TypeError) as e:
-                    logger.warning(
-                        "Skipping snapshot for %s: %s",
-                        getattr(snap, "ticker", "???"),
-                        e,
-                    )
+                ticker = getattr(snap, "ticker", None)
+                last_trade = getattr(snap, "last_trade", None)
+                price = getattr(last_trade, "price", None)
+                if not ticker or price is None:
+                    logger.warning("Skipping snapshot with no last-trade price: %r", ticker)
+                    continue
+                self._cache.update(
+                    ticker=ticker,
+                    price=price,
+                    timestamp=trade_timestamp_to_seconds(
+                        getattr(last_trade, "sip_timestamp", None)
+                    ),
+                )
+                processed += 1
             logger.debug("Massive poll: updated %d/%d tickers", processed, len(self._tickers))
 
         except Exception as e:
@@ -123,6 +144,6 @@ class MassiveDataSource(MarketDataSource):
     def _fetch_snapshots(self) -> list:
         """Synchronous call to the Massive REST API. Runs in a thread."""
         return self._client.get_snapshot_all(
-            market_type=SnapshotMarketType.STOCKS,
+            market_type=STOCKS_MARKET_TYPE,
             tickers=self._tickers,
         )
